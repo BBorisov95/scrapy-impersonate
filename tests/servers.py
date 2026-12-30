@@ -11,6 +11,7 @@ import select
 import socket
 import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional, Tuple
@@ -79,6 +80,35 @@ class EchoHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *args) -> None:
         pass
+
+
+class TruncatingHandler(BaseHTTPRequestHandler):
+    """Announces a body longer than the one it sends, then drops the connection."""
+
+    protocol_version = "HTTP/1.1"
+    SENT = 50_000
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(self.SENT * 10))
+        self.end_headers()
+        self.wfile.write(b"x" * self.SENT)
+        self.wfile.flush()
+        self.after_partial_body()
+        self.close_connection = True
+
+    def after_partial_body(self) -> None:
+        pass
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+class StallingHandler(TruncatingHandler):
+    """Sends a part of the body and then nothing, until the client times out."""
+
+    def after_partial_body(self) -> None:
+        time.sleep(2)
 
 
 class ConnectProxyHandler(BaseHTTPRequestHandler):

@@ -2,6 +2,7 @@ import json
 
 import pytest
 from curl_cffi import CurlOpt
+from curl_cffi.requests.exceptions import RequestException
 from scrapy.core.downloader.handlers import DownloadHandlers
 from scrapy.http.request import Request
 from scrapy.spiders import Spider
@@ -10,7 +11,7 @@ from scrapy.utils.test import get_crawler
 
 from scrapy_impersonate import ImpersonateDownloadHandler
 from scrapy_impersonate.handler import ASYNC_HANDLER_API
-from tests.servers import PROXY_CREDENTIALS
+from tests.servers import PROXY_CREDENTIALS, LocalServer, StallingHandler, TruncatingHandler
 
 
 @pytest.fixture
@@ -83,7 +84,7 @@ async def test_tls_handshake_size_is_tracked(handler, https_server):
 
     await download(handler, request)
 
-    size = request.meta["tls_total_handshake_size"]
+    size = request.meta["tls_total_handshake_size_bytes"]
     # at least the ClientHello and the server's certificate
     assert size > 2000
     assert handler._crawler.stats.get_value("impersonate/tls_handshake_bytes") == size
@@ -94,7 +95,7 @@ async def test_tls_handshake_size_is_zero_without_tls(handler, http_server):
 
     await download(handler, request)
 
-    assert request.meta["tls_total_handshake_size"] == 0
+    assert request.meta["tls_total_handshake_size_bytes"] == 0
 
 
 async def test_tls_handshake_size_keeps_the_user_debug_function(handler, https_server):
@@ -113,7 +114,68 @@ async def test_tls_handshake_size_keeps_the_user_debug_function(handler, https_s
     await download(handler, request)
 
     assert received
-    assert request.meta["tls_total_handshake_size"] > 0
+    assert request.meta["tls_total_handshake_size_bytes"] > 0
+
+
+async def test_sizes_of_a_dropped_download_are_tracked(handler, certificate):
+    server = LocalServer(TruncatingHandler, certificate=certificate)
+    request = Request(
+        server.url,
+        meta={"impersonate": "chrome", "impersonate_args": {"verify": False}},
+    )
+
+    try:
+        with pytest.raises(RequestException):
+            await download(handler, request)
+    finally:
+        server.stop()
+
+    assert request.meta["impersonate_failed"] is True
+    assert request.meta["impersonate_request_bytes"] > 0
+    # the headers and the part of the body that arrived, not the announced length
+    received = request.meta["impersonate_response_bytes"]
+    assert TruncatingHandler.SENT < received < TruncatingHandler.SENT + 1000
+    assert request.meta["tls_total_handshake_size_bytes"] > 2000
+    assert handler._crawler.stats.get_value("impersonate/response_bytes") == received
+
+
+async def test_sizes_of_a_timed_out_download_are_tracked(handler):
+    server = LocalServer(StallingHandler)
+    request = Request(
+        server.url, meta={"impersonate": "chrome", "impersonate_args": {"timeout": 1}}
+    )
+
+    try:
+        with pytest.raises(RequestException):
+            await download(handler, request)
+    finally:
+        server.stop()
+
+    assert request.meta["impersonate_failed"] is True
+    assert request.meta["impersonate_response_bytes"] > StallingHandler.SENT
+
+
+async def test_refused_connection_has_no_sizes(handler, http_server):
+    http_server.stop()
+    request = Request(http_server.url, meta={"impersonate": "chrome"})
+
+    with pytest.raises(RequestException):
+        await download(handler, request)
+
+    assert request.meta["impersonate_failed"] is True
+    assert request.meta["impersonate_request_bytes"] == 0
+    assert request.meta["impersonate_response_bytes"] == 0
+    assert request.meta["tls_total_handshake_size_bytes"] == 0
+
+
+async def test_failed_mark_is_cleared_by_the_next_attempt(handler, http_server):
+    request = Request(
+        http_server.url, meta={"impersonate": "chrome", "impersonate_failed": True}
+    )
+
+    await download(handler, request)
+
+    assert "impersonate_failed" not in request.meta
 
 
 @pytest.mark.filterwarnings("error::scrapy.exceptions.ScrapyDeprecationWarning")

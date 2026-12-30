@@ -1,9 +1,10 @@
 import inspect
 import time
-from typing import Type, TypeVar
+from typing import Any, Type, TypeVar
 
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
+from curl_cffi.requests.exceptions import RequestException
 from scrapy.core.downloader.handlers.http11 import (
     HTTP11DownloadHandler as HTTPDownloadHandler,
 )
@@ -19,6 +20,10 @@ from twisted.internet.defer import Deferred
 
 from scrapy_impersonate.parser import CurlOptionsParser, RequestParser
 from scrapy_impersonate.tls import TLSHandshakeCounter
+
+# Set in request.meta when the download failed, so that whoever reads the sizes can
+# tell them from those of an earlier attempt whose meta was copied by a retry.
+FAILED_META_KEY = "impersonate_failed"
 
 ImpersonateHandler = TypeVar("ImpersonateHandler", bound="ImpersonateDownloadHandler")
 
@@ -63,7 +68,28 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
                 return deferred_f_from_coro_f(self._download_request)(request)
             return super().download_request(request, spider)  # type: ignore[call-arg]
 
+    def _record_sizes(self, request: Request, response: Any, tls_handshake_size: int) -> None:
+        """Store the transfer sizes of an attempt in request.meta and add them to the stats.
+
+        Sizes as reported by libcurl, i.e. what actually went over the wire, unlike
+        downloader/*_bytes, which DownloaderStats rebuilds from the decoded Response.
+        """
+        request_bytes = response_bytes = 0
+        if response is not None:
+            request_bytes = response.request_size
+            response_bytes = response.header_size + response.download_size
+        self._crawler.stats.inc_value("impersonate/request_bytes", request_bytes)
+        self._crawler.stats.inc_value("impersonate/response_bytes", response_bytes)
+        request.meta["impersonate_request_bytes"] = request_bytes
+        request.meta["impersonate_response_bytes"] = response_bytes
+        # Not part of the above: libcurl leaves the TLS layer out of its sizes.
+        self._crawler.stats.inc_value("impersonate/tls_handshake_bytes", tls_handshake_size)
+        request.meta["tls_total_handshake_size_bytes"] = tls_handshake_size
+
     async def _download_request(self, request: Request) -> Response:
+        # a retry copies the meta of the attempt that failed
+        request.meta.pop(FAILED_META_KEY, None)
+
         # Work on a copy so CurlOptionsParser (which pops headers) does not mutate
         # the original request, and so those popped headers (e.g. Proxy-Authorization)
         # are not sent to the target server by RequestParser.
@@ -80,22 +106,20 @@ class ImpersonateDownloadHandler(HTTPDownloadHandler):
         async with AsyncSession(max_clients=1, curl_options=curl_options) as client:
             request_args = RequestParser(request_copy).as_dict()
             start_time = time.time()
-            response = await client.request(**request_args)
+            try:
+                response = await client.request(**request_args)
+            except RequestException as exc:
+                # Timeout, dropped connection...: what was transferred until then went
+                # over the wire (and through the proxy) all the same. curl_cffi attaches
+                # the partial response, or None if the request never started.
+                self._record_sizes(request, exc.response, tls_handshake.size)
+                request.meta[FAILED_META_KEY] = True
+                raise
             download_latency = time.time() - start_time
 
         headers = Headers(response.headers.multi_items())
         headers.pop("Content-Encoding", None)
-        # Sizes as reported by libcurl, i.e. what actually went over the wire, unlike
-        # downloader/*_bytes, which DownloaderStats rebuilds from the decoded Response.
-        request_bytes = response.request_size
-        response_bytes = response.header_size + response.download_size
-        self._crawler.stats.inc_value("impersonate/request_bytes", request_bytes)
-        self._crawler.stats.inc_value("impersonate/response_bytes", response_bytes)
-        request.meta["impersonate_request_bytes"] = request_bytes
-        request.meta["impersonate_response_bytes"] = response_bytes
-        # Not part of the above: libcurl leaves the TLS layer out of its sizes.
-        self._crawler.stats.inc_value("impersonate/tls_handshake_bytes", tls_handshake.size)
-        request.meta["tls_total_handshake_size_bytes"] = tls_handshake.size
+        self._record_sizes(request, response, tls_handshake.size)
 
         respcls = responsetypes.from_args(
             headers=headers,

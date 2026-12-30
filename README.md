@@ -124,9 +124,13 @@ yield scrapy.Request(
 
 ### tls-handshake-size
 
-Every request downloaded through the handler gets `request.meta["tls_total_handshake_size"]`: the bytes the TLS handshake took on the wire, both directions, counting whole TLS records (record framing and encryption overhead included) and the server's NewSessionTicket messages. It is `0` for plain HTTP. The total across the crawl is kept in the `impersonate/tls_handshake_bytes` stat.
+Every request downloaded through the handler gets `request.meta["tls_total_handshake_size_bytes"]`: the bytes the TLS handshake took on the wire, both directions, counting whole TLS records (record framing and encryption overhead included) and the server's NewSessionTicket messages. It is `0` for plain HTTP. The total across the crawl is kept in the `impersonate/tls_handshake_bytes` stat.
 
 It is measured through libcurl's debug callback, so `VERBOSE` is always enabled; a `DEBUGFUNCTION` set through `impersonate_curl_options` is still called.
+
+### failed-downloads
+
+A download that fails (timeout, dropped connection) still records what was transferred until then, in the stats and in `request.meta`: `impersonate_request_bytes`, `impersonate_response_bytes` and `tls_total_handshake_size_bytes`. `request.meta["impersonate_failed"]` is `True` in that case, and it is removed when the request is attempted again.
 
 
 ## Supported browsers
